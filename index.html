@@ -296,6 +296,26 @@ select.inp option{background:var(--bg2)}
 /* MONO NUMBERS */
 .mono{font-family:'Space Mono',monospace}
 
+/* INSTALL BANNER */
+#installBanner{
+  display:none;position:fixed;bottom:0;left:0;right:0;z-index:600;
+  background:linear-gradient(135deg,#1e293b,#0f172a);
+  border-top:1px solid rgba(56,189,248,.3);
+  padding:12px 16px;align-items:center;justify-content:space-between;gap:10px;
+  box-shadow:0 -4px 24px rgba(0,0,0,.5);
+}
+#installBanner.show{display:flex}
+
+/* OFFLINE PILL */
+#offlinePill{
+  display:none;position:fixed;top:8px;left:50%;transform:translateX(-50%);
+  background:#1e293b;border:1px solid var(--yellow);color:var(--yellow);
+  padding:5px 14px;border-radius:99px;font-size:11px;font-weight:700;
+  z-index:700;white-space:nowrap;letter-spacing:.3px;
+  box-shadow:0 2px 12px rgba(0,0,0,.4);
+}
+#offlinePill.show{display:block}
+
 /* EMPTY STATE */
 .empty{text-align:center;padding:40px 20px;color:var(--text3)}
 .empty .ico{font-size:40px;margin-bottom:12px}
@@ -656,6 +676,24 @@ select.inp option{background:var(--bg2)}
 <!-- Toast -->
 <div id="toast" class="toast"></div>
 
+<!-- Offline Pill -->
+<div id="offlinePill">📴 Offline — data cached locally</div>
+
+<!-- Install Banner -->
+<div id="installBanner">
+  <div style="display:flex;align-items:center;gap:10px;min-width:0">
+    <div style="font-size:28px;flex-shrink:0">🏪</div>
+    <div style="min-width:0">
+      <div style="font-size:13px;font-weight:800;white-space:nowrap">Install ShopMaster Pro</div>
+      <div style="font-size:11px;color:var(--text3);white-space:nowrap">Works offline · Fast home screen access</div>
+    </div>
+  </div>
+  <div style="display:flex;gap:8px;flex-shrink:0">
+    <button onclick="dismissInstall()" class="btn btn-ghost btn-xs">Later</button>
+    <button onclick="doInstall()" class="btn btn-accent btn-sm">📲 Install</button>
+  </div>
+</div>
+
 <script>
 // ═══════════════════════════════════════════════
 // FIREBASE INIT
@@ -670,13 +708,62 @@ firebase.initializeApp({
 });
 const auth = firebase.auth();
 const db = firebase.firestore();
+
+// ── Offline persistence (IndexedDB cache for Firestore) ──
+db.enablePersistence({synchronizeTabs:true}).catch(err=>{
+  if(err.code==='failed-precondition') console.warn('ShopMaster: multiple tabs — offline persistence limited to one tab');
+  else if(err.code==='unimplemented') console.warn('ShopMaster: browser does not support Firestore offline persistence');
+});
+
 const ADMIN_UID = 'xgX5qDLpTBeaM34KgT2O20Afwh02';
 const TS = firebase.firestore.FieldValue.serverTimestamp;
 const INC = firebase.firestore.FieldValue.increment;
 
-// PWA Manifest
-(()=>{
-  const m={name:"ShopMaster Pro",short_name:"ShopMaster",start_url:"./",display:"standalone",background_color:"#0f172a",theme_color:"#0f172a",icons:[]};
+// PWA Manifest with generated icons
+(async ()=>{
+  function genIcon(size){
+    const c=document.createElement('canvas');
+    c.width=c.height=size;
+    const x=c.getContext('2d');
+    const r=size*0.18;
+    x.fillStyle='#0f172a';
+    x.beginPath();x.roundRect(0,0,size,size,r);x.fill();
+    // Outer glow ring
+    x.strokeStyle='rgba(56,189,248,0.25)';x.lineWidth=size*0.03;
+    x.beginPath();x.roundRect(size*0.05,size*0.05,size*0.9,size*0.9,r*0.8);x.stroke();
+    // Accent circle
+    const g=x.createRadialGradient(size/2,size*0.42,0,size/2,size*0.42,size*0.3);
+    g.addColorStop(0,'#38bdf8');g.addColorStop(1,'#0284c7');
+    x.fillStyle=g;
+    x.beginPath();x.arc(size/2,size*0.42,size*0.28,0,Math.PI*2);x.fill();
+    // Letters SM
+    x.fillStyle='#0f172a';
+    x.font=`900 ${Math.round(size*0.26)}px Arial,sans-serif`;
+    x.textAlign='center';x.textBaseline='middle';
+    x.fillText('SM',size/2,size*0.43);
+    // Bottom label
+    x.fillStyle='#38bdf8';
+    x.font=`700 ${Math.round(size*0.09)}px Arial,sans-serif`;
+    x.fillText('SHOPMASTER',size/2,size*0.79);
+    return new Promise(res=>c.toBlob(b=>res(URL.createObjectURL(b)),'image/png'));
+  }
+  const [ic192,ic512]=await Promise.all([genIcon(192),genIcon(512)]);
+  const m={
+    name:"ShopMaster Pro",
+    short_name:"ShopMaster",
+    description:"Kenya's Smart Shop Management System",
+    start_url:"./",
+    display:"standalone",
+    orientation:"portrait",
+    background_color:"#0f172a",
+    theme_color:"#0f172a",
+    lang:"en",
+    categories:["business","finance","productivity"],
+    icons:[
+      {src:ic192,sizes:"192x192",type:"image/png",purpose:"any maskable"},
+      {src:ic512,sizes:"512x512",type:"image/png",purpose:"any maskable"}
+    ]
+  };
   const b=new Blob([JSON.stringify(m)],{type:"application/manifest+json"});
   document.getElementById("pwaManifest").href=URL.createObjectURL(b);
 })();
@@ -1559,14 +1646,109 @@ async function delAuditRecs(){
 }
 
 // ═══════════════════════════════════════════════
-// PWA SERVICE WORKER
+// PWA SERVICE WORKER — cache-first offline shell
 // ═══════════════════════════════════════════════
 if('serviceWorker' in navigator){
+  const CACHE='shopmaster-v2';
+  const SHELL=[
+    'https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Space+Mono:wght@400;700&display=swap',
+    'https://www.gstatic.com/firebasejs/9.22.0/firebase-app-compat.js',
+    'https://www.gstatic.com/firebasejs/9.22.0/firebase-auth-compat.js',
+    'https://www.gstatic.com/firebasejs/9.22.0/firebase-firestore-compat.js',
+    'https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js',
+    'https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.5.28/jspdf.plugin.autotable.min.js'
+  ];
+  const sw=`
+const CACHE='${CACHE}';
+const SKIP_HOSTS=['firestore.googleapis.com','firebase.googleapis.com','identitytoolkit.googleapis.com','securetoken.googleapis.com','accounts.google.com'];
+self.addEventListener('install',e=>{
+  e.waitUntil(
+    caches.open(CACHE).then(c=>
+      Promise.allSettled(${JSON.stringify(SHELL)}.map(u=>
+        fetch(u,{mode:'cors'}).then(r=>{if(r.ok)c.put(u,r);}).catch(()=>{})
+      ))
+    ).then(()=>self.skipWaiting())
+  );
+});
+self.addEventListener('activate',e=>{
+  e.waitUntil(
+    caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==CACHE).map(k=>caches.delete(k))))
+    .then(()=>self.clients.claim())
+  );
+});
+self.addEventListener('fetch',e=>{
+  if(e.request.method!=='GET')return;
+  const u=new URL(e.request.url);
+  if(SKIP_HOSTS.some(h=>u.hostname.includes(h)))return;
+  e.respondWith(
+    caches.match(e.request).then(hit=>{
+      const net=fetch(e.request).then(r=>{
+        if(r&&r.ok&&r.type!=='opaque'){
+          const cl=r.clone();
+          caches.open(CACHE).then(c=>c.put(e.request,cl));
+        }
+        return r;
+      }).catch(()=>null);
+      return hit||(net.then(r=>r||new Response('Offline',{status:503})));
+    })
+  );
+});
+`;
   try{
-    const sw=`self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(clients.claim()));self.addEventListener('fetch',e=>{if(e.request.method==='GET')e.respondWith(fetch(e.request).catch(()=>caches.match(e.request)));});`;
-    navigator.serviceWorker.register(URL.createObjectURL(new Blob([sw],{type:'application/javascript'}))).catch(()=>{});
+    navigator.serviceWorker.register(
+      URL.createObjectURL(new Blob([sw],{type:'application/javascript'})),
+      {scope:'./'}
+    ).catch(()=>{});
   }catch(e){}
 }
+
+// ═══════════════════════════════════════════════
+// INSTALL PROMPT
+// ═══════════════════════════════════════════════
+let _dPrompt=null;
+window.addEventListener('beforeinstallprompt',e=>{
+  e.preventDefault();
+  _dPrompt=e;
+  // Delay banner slightly so it doesn't appear on page load
+  setTimeout(()=>{
+    if(!localStorage.getItem('sm_install_dismissed')){
+      document.getElementById('installBanner').classList.add('show');
+    }
+  },4000);
+});
+window.addEventListener('appinstalled',()=>{
+  document.getElementById('installBanner').classList.remove('show');
+  _dPrompt=null;
+  toast('✅ ShopMaster Pro installed!');
+});
+async function doInstall(){
+  if(!_dPrompt)return;
+  _dPrompt.prompt();
+  const{outcome}=await _dPrompt.userChoice;
+  _dPrompt=null;
+  document.getElementById('installBanner').classList.remove('show');
+  if(outcome==='accepted')toast('🎉 Installing ShopMaster Pro…');
+}
+function dismissInstall(){
+  document.getElementById('installBanner').classList.remove('show');
+  localStorage.setItem('sm_install_dismissed','1');
+}
+
+// ═══════════════════════════════════════════════
+// ONLINE / OFFLINE INDICATOR
+// ═══════════════════════════════════════════════
+function updateNetStatus(){
+  const pill=document.getElementById('offlinePill');
+  if(!navigator.onLine){
+    pill.classList.add('show');
+  } else {
+    pill.classList.remove('show');
+  }
+}
+window.addEventListener('online', ()=>{updateNetStatus();toast('🌐 Back online');});
+window.addEventListener('offline',()=>{updateNetStatus();toast('📴 Offline — using cached data');});
+updateNetStatus();
+
 </script>
 </body>
 </html>
