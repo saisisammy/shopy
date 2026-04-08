@@ -349,6 +349,7 @@ select.inp option{background:var(--bg2)}
     <h1 style="font-size:26px;font-weight:800;margin-bottom:4px">ShopMaster Pro</h1>
     <p style="color:var(--text3);font-size:13px;margin-bottom:28px">Complete Shop Management</p>
     <div class="spin" style="margin:0 auto"></div>
+    <p id="loadStatus" style="color:var(--text3);font-size:12px;margin-top:16px;min-height:18px"></p>
   </div>
   <div class="attr" style="position:absolute;bottom:16px;border:none;margin:0">
     Powered by <b>Mr. Saisi Nyongesa Sammy</b>
@@ -777,30 +778,107 @@ let ld={products:[],sales:[],debtors:[],expenses:[]};
 let auditData=null;
 
 // ═══════════════════════════════════════════════
+// SESSION PERSISTENCE (survives offline restarts)
+// ═══════════════════════════════════════════════
+const SM_SESSION_KEY = 'sm_session_v2';
+
+function saveSession(type, user, shopId, shopData){
+  try{
+    localStorage.setItem(SM_SESSION_KEY, JSON.stringify({
+      type, uid:user.uid, email:user.email,
+      shopId: shopId||null,
+      shopData: shopData||null,
+      savedAt: Date.now()
+    }));
+  }catch(e){}
+}
+function loadSession(){
+  try{ return JSON.parse(localStorage.getItem(SM_SESSION_KEY)||'null'); }
+  catch(e){ return null; }
+}
+function clearSession(){
+  try{ localStorage.removeItem(SM_SESSION_KEY); }catch(e){}
+}
+
+// ═══════════════════════════════════════════════
 // AUTH
 // ═══════════════════════════════════════════════
 auth.onAuthStateChanged(async user=>{
-  hideScreen('loadingScreen');
+  const setStatus = t => { const el=G('loadStatus'); if(el) el.textContent=t; };
+
   if(user){
     cUser=user;
-    if(user.uid===ADMIN_UID){
-      G('adminEmail').textContent=user.email;
-      showScreen('adminPanel');
-      initAdmin();
-    } else {
-      const shop=await findShop(user.email);
-      if(shop){
-        cShopId=shop.id; cShop=shop.data;
+    try{
+      if(user.uid===ADMIN_UID){
+        saveSession('admin', user);
+        G('adminEmail').textContent=user.email;
+        hideScreen('loadingScreen');
+        showScreen('adminPanel');
+        initAdmin();
+      } else {
+        setStatus(navigator.onLine ? 'Loading shop data…' : '📴 Restoring offline data…');
+        const shop = await findShop(user.email);
+        if(shop){
+          cShopId=shop.id; cShop=shop.data;
+          saveSession('shop', user, shop.id, shop.data);
+          hideScreen('loadingScreen');
+          showScreen('shopPanel');
+          initShop();
+        } else {
+          hideScreen('loadingScreen');
+          showScreen('loginScreen');
+          showErr('loginErr',`No shop found for ${user.email}. Contact admin.`);
+          auth.signOut();
+        }
+      }
+    } catch(err){
+      // Network error while fetching shop — try session cache
+      console.warn('Auth setup error (likely offline):', err.message);
+      setStatus('📴 Offline — loading from cache…');
+      const sess = loadSession();
+      if(sess && sess.uid===user.uid && sess.type==='shop' && sess.shopId){
+        cShopId = sess.shopId;
+        cShop   = sess.shopData;
+        hideScreen('loadingScreen');
         showScreen('shopPanel');
         initShop();
+        toast('📴 Offline mode — showing cached data');
+      } else if(sess && sess.uid===user.uid && sess.type==='admin'){
+        hideScreen('loadingScreen');
+        G('adminEmail').textContent = user.email;
+        showScreen('adminPanel');
+        initAdmin();
+        toast('📴 Offline mode');
       } else {
+        hideScreen('loadingScreen');
         showScreen('loginScreen');
-        showErr('loginErr',`No shop found for ${user.email}. Contact admin.`);
-        auth.signOut();
+        showErr('loginErr','Offline and no cached session. Please connect to sign in.');
       }
     }
   } else {
+    // No Firebase user — try session cache when offline
+    const sess = loadSession();
+    if(sess && !navigator.onLine){
+      setStatus('📴 Offline — restoring session…');
+      if(sess.type==='shop' && sess.shopId){
+        cShopId = sess.shopId;
+        cShop   = sess.shopData;
+        hideScreen('loadingScreen');
+        showScreen('shopPanel');
+        initShop();
+        toast('📴 Offline mode — showing cached data');
+        return;
+      } else if(sess.type==='admin'){
+        hideScreen('loadingScreen');
+        G('adminEmail').textContent = sess.email||'Administrator';
+        showScreen('adminPanel');
+        initAdmin();
+        toast('📴 Offline mode');
+        return;
+      }
+    }
     stopAll(); cUser=null; cShopId=null; cShop=null;
+    hideScreen('loadingScreen');
     showScreen('loginScreen');
   }
 });
@@ -820,11 +898,30 @@ async function doGoogleSignIn(){
   }
 }
 
-function doSignOut(){ if(confirm('Sign out?')) auth.signOut(); }
+function doSignOut(){
+  if(confirm('Sign out?')){
+    clearSession();
+    auth.signOut();
+  }
+}
 
+// findShop: network first, then Firestore cache, then session cache
 async function findShop(email){
-  const s=await db.collection('shops').where('shopkeeperEmail','==',email.toLowerCase()).limit(1).get();
-  if(!s.empty){const d=s.docs[0];return{id:d.id,data:d.data()};}
+  const q = db.collection('shops').where('shopkeeperEmail','==',email.toLowerCase()).limit(1);
+  // Try network (or Firestore offline cache automatically)
+  try{
+    const s = await q.get();
+    if(!s.empty){ const d=s.docs[0]; return{id:d.id,data:d.data()}; }
+  }catch(netErr){
+    // Network failed — force cache-only source
+    try{
+      const s = await q.get({source:'cache'});
+      if(!s.empty){ const d=s.docs[0]; return{id:d.id,data:d.data()}; }
+    }catch(cacheErr){
+      // Not in Firestore cache either — let caller use localStorage session
+      throw netErr;
+    }
+  }
   return null;
 }
 
@@ -1002,22 +1099,47 @@ function initShop(){
 
 function startListeners(){
   stopAll();
-  const u1=db.collection(`shops/${cShopId}/products`).orderBy('addedAt','desc').onSnapshot(snap=>{
-    ld.products=snap.docs.map(d=>({id:d.id,...d.data()}));
-    renderStock();updateProdDrop();refreshDash();
-  });
-  const u2=db.collection(`shops/${cShopId}/sales`).orderBy('date','desc').limit(200).onSnapshot(snap=>{
-    ld.sales=snap.docs.map(d=>({id:d.id,...d.data()}));
-    renderRecentSales();renderSalesSummary();refreshDash();
-  });
-  const u3=db.collection(`shops/${cShopId}/debtors`).orderBy('createdAt','desc').onSnapshot(snap=>{
-    ld.debtors=snap.docs.map(d=>({id:d.id,...d.data()}));
-    renderDebtors();refreshDash();
-  });
-  const u4=db.collection(`shops/${cShopId}/expenses`).orderBy('date','desc').onSnapshot(snap=>{
-    ld.expenses=snap.docs.map(d=>({id:d.id,...d.data()}));
-    renderExp();refreshDash();
-  });
+
+  // Firestore onSnapshot works offline automatically when persistence is enabled.
+  // includeMetadataChanges lets us know when data is from cache vs server.
+  const snapOpts = {includeMetadataChanges: true};
+
+  const onErr = col => err => {
+    console.warn(`Listener error [${col}]:`, err.message);
+    // On offline error, try loading once from cache
+    db.collection(`shops/${cShopId}/${col}`).get({source:'cache'}).then(snap=>{
+      if(col==='products'){ld.products=snap.docs.map(d=>({id:d.id,...d.data()}));renderStock();updateProdDrop();}
+      if(col==='sales'){ld.sales=snap.docs.map(d=>({id:d.id,...d.data()}));renderRecentSales();renderSalesSummary();}
+      if(col==='debtors'){ld.debtors=snap.docs.map(d=>({id:d.id,...d.data()}));renderDebtors();}
+      if(col==='expenses'){ld.expenses=snap.docs.map(d=>({id:d.id,...d.data()}));renderExp();}
+      refreshDash();
+    }).catch(()=>{});
+  };
+
+  const u1=db.collection(`shops/${cShopId}/products`).orderBy('addedAt','desc')
+    .onSnapshot(snapOpts, snap=>{
+      ld.products=snap.docs.map(d=>({id:d.id,...d.data()}));
+      renderStock();updateProdDrop();refreshDash();
+    }, onErr('products'));
+
+  const u2=db.collection(`shops/${cShopId}/sales`).orderBy('date','desc').limit(200)
+    .onSnapshot(snapOpts, snap=>{
+      ld.sales=snap.docs.map(d=>({id:d.id,...d.data()}));
+      renderRecentSales();renderSalesSummary();refreshDash();
+    }, onErr('sales'));
+
+  const u3=db.collection(`shops/${cShopId}/debtors`).orderBy('createdAt','desc')
+    .onSnapshot(snapOpts, snap=>{
+      ld.debtors=snap.docs.map(d=>({id:d.id,...d.data()}));
+      renderDebtors();refreshDash();
+    }, onErr('debtors'));
+
+  const u4=db.collection(`shops/${cShopId}/expenses`).orderBy('date','desc')
+    .onSnapshot(snapOpts, snap=>{
+      ld.expenses=snap.docs.map(d=>({id:d.id,...d.data()}));
+      renderExp();refreshDash();
+    }, onErr('expenses'));
+
   listeners.push(u1,u2,u3,u4);
 }
 
@@ -1452,7 +1574,13 @@ function saveSettings(){
   const n=getV('st_n').trim(),l=getV('st_l').trim();
   if(!n){toast('Shop name required');return;}
   db.collection('shops').doc(cShopId).update({name:n,location:l})
-    .then(()=>{cShop.name=n;cShop.location=l;setTxt('sh_name',n);setTxt('sh_loc',l);setTxt('d_sName',n);closeModal('mSettings');toast('Settings saved!');})
+    .then(()=>{
+      cShop.name=n;cShop.location=l;
+      setTxt('sh_name',n);setTxt('sh_loc',l);setTxt('d_sName',n);
+      // Keep session cache in sync
+      if(cUser) saveSession('shop', cUser, cShopId, cShop);
+      closeModal('mSettings');toast('Settings saved!');
+    })
     .catch(e=>toast('Error: '+e.message));
 }
 
